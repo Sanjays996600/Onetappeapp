@@ -1,0 +1,317 @@
+// ============================================================================
+// OneTappe — Database Schema (PostgreSQL via Prisma)
+// ----------------------------------------------------------------------------
+// SECURITY MODEL (read this before touching any query):
+//   * Every customer-owned row (Address, Booking, Payment, Rating) carries a
+//     `userId`. Every query in the API layer MUST filter by the authenticated
+//     user's id — there are no "list all" endpoints for customer data.
+//   * Workers only ever see bookings they were OFFERED or ASSIGNED, and the
+//     customer's full address is revealed only AFTER the worker accepts.
+//   * OTPs and the job-start Service PIN are never stored in plaintext:
+//     login OTPs are SHA-256 hashed; the Service PIN is AES-256-GCM encrypted
+//     so it can be re-displayed to its owner (and only its owner).
+// ============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ----------------------------------------------------------------------------
+// SECTION 1: Identity & Auth
+// ----------------------------------------------------------------------------
+
+enum UserRole {
+  CUSTOMER
+  WORKER
+  ADMIN
+}
+
+model User {
+  id              String    @id @default(uuid())
+  phone           String    @unique // E.164, e.g. +919876543210 — the login identity
+  role            UserRole  @default(CUSTOMER)
+
+  // Profile fields collected on the sign-up page (null until profile complete)
+  fullName        String?
+  dob             DateTime? @db.Date
+  email           String?   @unique
+
+  // True once fullName/dob/email AND at least one address exist.
+  // The mobile app uses this flag to decide which screen to land on.
+  profileComplete Boolean   @default(false)
+
+  // The customer's permanent 4-digit job-start PIN ("same OTP for every
+  // order"). AES-256-GCM encrypted — see lib/crypto.ts. Only the owner can
+  // fetch it; workers submit it and the server verifies.
+  servicePinEnc   String?
+
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  addresses       Address[]
+  bookings        Booking[]     @relation("CustomerBookings")
+  workerProfile   WorkerProfile?
+  ratingsGiven    Rating[]
+}
+
+// One row per OTP send. Consumed or expired rows are useless to an attacker
+// because only the SHA-256 hash is stored and attempts are capped.
+model OtpRequest {
+  id         String    @id @default(uuid())
+  phone      String
+  otpHash    String    // sha256(otp + phone) — never the raw OTP
+  expiresAt  DateTime  // now + 5 minutes
+  attempts   Int       @default(0) // verification tries; locked after 5
+  consumedAt DateTime? // set on successful verification (single use)
+  createdAt  DateTime  @default(now())
+
+  @@index([phone, createdAt])
+}
+
+// ----------------------------------------------------------------------------
+// SECTION 2: Customer Addresses
+// ----------------------------------------------------------------------------
+
+model Address {
+  id          String   @id @default(uuid())
+  userId      String   // OWNER — every address query must filter on this
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // Map pin (auto-detected or user-adjusted on the map screen)
+  latitude    Float
+  longitude   Float
+
+  // Manually-filled detail fields below the map
+  flatNo      String
+  societyName String
+  landmark    String? // "nearby" field in the UI
+  pincode     String
+  label       String  @default("Home") // Home / Work / Other
+
+  isDefault   Boolean  @default(false)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  bookings    Booking[]
+
+  @@index([userId])
+}
+
+// ----------------------------------------------------------------------------
+// SECTION 3: Service Catalogue
+// ----------------------------------------------------------------------------
+// HOUSE_HELP is live; APPLIANCE_ENGINEER / ELDER_CARE / CHILD_CARE are seeded
+// with comingSoon=true so the home screen can show them greyed out.
+
+model Service {
+  id          String  @id @default(uuid())
+  code        String  @unique // HOUSE_HELP, APPLIANCE_ENGINEER, ELDER_CARE, CHILD_CARE
+  name        String
+  description String
+  iconKey     String  // client-side icon lookup key
+  isActive    Boolean @default(true)
+  comingSoon  Boolean @default(false)
+  sortOrder   Int     @default(0)
+
+  packages    ServicePackage[]
+  bookings    Booking[]
+  workers     WorkerSkill[]
+}
+
+// Priced options inside a service, e.g. House Help: 2 hrs ₹199, 4 hrs ₹399.
+model ServicePackage {
+  id              String  @id @default(uuid())
+  serviceId       String
+  service         Service @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+  name            String  // "2 Hours", "4 Hours"
+  durationMinutes Int     // 120, 240 — drives the in-progress job timer
+  priceInr        Int     // stored in whole rupees; convert to paise for gateway
+  isActive        Boolean @default(true)
+
+  bookings        Booking[]
+
+  @@index([serviceId])
+}
+
+// ----------------------------------------------------------------------------
+// SECTION 4: Gig Workers
+// ----------------------------------------------------------------------------
+
+model WorkerProfile {
+  id             String   @id @default(uuid())
+  userId         String   @unique
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // Live location, pushed by the worker app every ~15s while online.
+  // Used for the 5 km radius search and customer-side tracking/ETA.
+  currentLat     Float?
+  currentLng     Float?
+  lastLocationAt DateTime?
+  isOnline       Boolean  @default(false)
+
+  // Aggregate rating shown to customers (updated on every new Rating row)
+  ratingAvg      Float    @default(0)
+  ratingCount    Int      @default(0)
+
+  skills         WorkerSkill[]
+  offers         JobOffer[]
+  bookings       Booking[]     @relation("WorkerBookings")
+  ratings        Rating[]
+
+  @@index([isOnline])
+}
+
+// Which services a worker is verified to perform.
+model WorkerSkill {
+  workerId  String
+  worker    WorkerProfile @relation(fields: [workerId], references: [id], onDelete: Cascade)
+  serviceId String
+  service   Service       @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+
+  @@id([workerId, serviceId])
+}
+
+// ----------------------------------------------------------------------------
+// SECTION 5: Bookings & the Job Lifecycle
+// ----------------------------------------------------------------------------
+// Status flow (enforced in bookings/worker modules — never skip a state):
+//   PENDING_PAYMENT -> PAID -> ASSIGNING -> ASSIGNED -> WORKER_EN_ROUTE
+//     -> IN_PROGRESS -> COMPLETED -> (RATED via Rating row)
+//   Any state before IN_PROGRESS can move to CANCELLED.
+
+enum BookingStatus {
+  PENDING_PAYMENT
+  PAID
+  ASSIGNING
+  ASSIGNED
+  WORKER_EN_ROUTE
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+}
+
+model Booking {
+  id              String         @id @default(uuid())
+  userId          String         // OWNER (customer) — always filter on this
+  user            User           @relation("CustomerBookings", fields: [userId], references: [id])
+  addressId       String
+  address         Address        @relation(fields: [addressId], references: [id])
+  serviceId       String
+  service         Service        @relation(fields: [serviceId], references: [id])
+  packageId       String
+  package         ServicePackage @relation(fields: [packageId], references: [id])
+
+  // Slot chosen on the date & time screen
+  scheduledDate   DateTime       @db.Date
+  slotStart       DateTime       // full timestamp of slot start
+  amountInr       Int            // price snapshot at booking time
+
+  status          BookingStatus  @default(PENDING_PAYMENT)
+
+  // Assignment result
+  workerId        String?
+  worker          WorkerProfile? @relation("WorkerBookings", fields: [workerId], references: [id])
+  assignedAt      DateTime?
+  reachDeadline   DateTime?      // assignedAt + 30 min — worker must arrive by this
+
+  // Job timer (set when the worker submits the customer's Service PIN)
+  jobStartedAt    DateTime?
+  jobEndsAt       DateTime?      // jobStartedAt + package.durationMinutes
+  completedAt     DateTime?
+
+  cancelledAt     DateTime?
+  cancelReason    String?
+
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+
+  payment         Payment?
+  offers          JobOffer[]
+  rating          Rating?
+
+  @@index([userId, createdAt])
+  @@index([workerId, status])
+}
+
+// One offer per (booking, worker). Offers are sent to nearby workers and
+// expire after OFFER_EXPIRY_SECONDS; first ACCEPTED wins (atomic update).
+enum OfferStatus {
+  OFFERED
+  ACCEPTED
+  DECLINED
+  EXPIRED
+  WITHDRAWN // another worker already accepted
+}
+
+model JobOffer {
+  id         String        @id @default(uuid())
+  bookingId  String
+  booking    Booking       @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  workerId   String
+  worker     WorkerProfile @relation(fields: [workerId], references: [id], onDelete: Cascade)
+  distanceKm Float         // worker -> customer distance when offered
+  status     OfferStatus   @default(OFFERED)
+  expiresAt  DateTime
+  createdAt  DateTime      @default(now())
+
+  @@unique([bookingId, workerId])
+  @@index([workerId, status])
+}
+
+// ----------------------------------------------------------------------------
+// SECTION 6: Payments
+// ----------------------------------------------------------------------------
+
+enum PaymentStatus {
+  CREATED   // gateway order created, awaiting customer action
+  SUCCESS   // signature verified — money captured
+  FAILED
+  REFUNDED
+}
+
+model Payment {
+  id                String        @id @default(uuid())
+  bookingId         String        @unique
+  booking           Booking       @relation(fields: [bookingId], references: [id])
+  userId            String        // denormalised owner for fast ownership checks
+  amountInr         Int
+  provider          String        @default("razorpay")
+  providerOrderId   String        @unique
+  providerPaymentId String?
+  status            PaymentStatus @default(CREATED)
+  verifiedAt        DateTime?     // when the HMAC signature check passed
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  @@index([userId])
+}
+
+// ----------------------------------------------------------------------------
+// SECTION 7: Ratings
+// ----------------------------------------------------------------------------
+// After COMPLETED the customer rates (a) the gig worker and (b) the OneTappe
+// platform/service itself, in one submission.
+
+model Rating {
+  id             String        @id @default(uuid())
+  bookingId      String        @unique
+  booking        Booking       @relation(fields: [bookingId], references: [id])
+  userId         String        // rater (must equal booking.userId)
+  user           User          @relation(fields: [userId], references: [id])
+  workerId       String
+  worker         WorkerProfile @relation(fields: [workerId], references: [id])
+
+  workerStars    Int     // 1..5 — feeds WorkerProfile.ratingAvg
+  workerReview   String?
+  platformStars  Int     // 1..5 — app/service feedback for OneTappe
+  platformReview String?
+
+  createdAt      DateTime @default(now())
+
+  @@index([workerId])
+}

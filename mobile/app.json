@@ -1,0 +1,22 @@
+{
+  "expo": {
+    "name": "OneTappe",
+    "slug": "onetappe",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "splash": {
+      "backgroundColor": "#0F4C81"
+    },
+    "ios": {
+      "supportsTablet": false,
+      "infoPlist": {
+        "NSLocationWhenInUseUsageDescription": "OneTappe uses your location to auto-detect your service address."
+      }
+    },
+    "android": {
+      "package": "com.onetappe.customer",
+      "permissions": ["ACCESS_FINE_LOCATION", "ACCESS_COARSE_LOCATION"]
+    }
+  }
+}

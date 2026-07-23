@@ -1,0 +1,16 @@
+# Dependencies
+node_modules/
+
+# Builds
+dist/
+build/
+.expo/
+
+# Environment — secrets never enter git
+.env
+.env.*
+!.env.example
+
+# Logs & OS noise
+*.log
+.DS_Store
